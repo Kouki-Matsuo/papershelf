@@ -6,7 +6,7 @@
 // iPhone はメモリが少ないため、全ページを一度に描くとページごと落ちてしまう。
 // そこで「画面に見えているページとその前後」だけを描き、離れたページは消してメモリを空ける。
 
-import { useEffect, useRef, useState } from "react";
+import { Component, useEffect, useRef, useState, type ReactNode } from "react";
 import { Document, Page, pdfjs } from "react-pdf";
 import "react-pdf/dist/Page/TextLayer.css";
 import "react-pdf/dist/Page/AnnotationLayer.css";
@@ -17,6 +17,28 @@ pdfjs.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/legacy/build/pdf.worker.min.mjs",
   import.meta.url,
 ).toString();
+
+// Safari（iPhone・iPad・Mac）は ReadableStream を「for await」で読む機能に未対応。
+// PDF.js は本文テキストの取り出しでこの機能を使うため、Safari ではページごと落ちてしまう。
+// 標準の getReader() を使って同じ動きを補う。
+if (typeof ReadableStream !== "undefined" && !(Symbol.asyncIterator in ReadableStream.prototype)) {
+  Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, {
+    configurable: true,
+    writable: true,
+    value: async function* (this: ReadableStream) {
+      const reader = this.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) return;
+          yield value;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    },
+  });
+}
 
 // 描画の細かさの上限（iPhone は画面が3倍の細かさだが、2倍で十分読める。メモリ使用量は約半分になる）
 const MAX_PIXEL_RATIO = 2;
@@ -68,7 +90,39 @@ function LazyPage({
   );
 }
 
+/**
+ * PDFの表示で予期しないエラーが起きても、ページ全体が落ちないようにする仕切り。
+ * エラー時は PDF の枠の中だけにメッセージを出す（書誌情報やメモはそのまま使える）。
+ */
+class PdfErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(error: unknown) {
+    console.error("PDFの表示中にエラーが発生しました", error);
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="rounded-lg border bg-muted/40">
+          {message("PDFを表示できませんでした。「新しいタブで開く」をお試しください")}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function PdfViewer({ url }: { url: string }) {
+  return (
+    <PdfErrorBoundary>
+      <PdfViewerInner url={url} />
+    </PdfErrorBoundary>
+  );
+}
+
+function PdfViewerInner({ url }: { url: string }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollRoot, setScrollRoot] = useState<HTMLElement | null>(null);
   const [width, setWidth] = useState(0);
